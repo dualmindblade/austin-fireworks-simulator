@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local Claude Code permissions (personal, not shared config)
+.claude/settings.local.json
+
+# Superseded viewshed pipeline (Dec 2025): rasterio + downloaded USGS/TxGIO
+# DEM GeoTIFFs, replaced by fireworks_viewshed.py building a DSM straight
+# from the LAZ tiles. Kept on disk for reference but not tracked.
+viewshed_analysis.py
+create_map.py
+dem_temp/
+dem_data/
+output/
+
+# Generated viewshed outputs (regenerate: python fireworks_viewshed.py "tiles/*.laz"
+# then python overlay_map.py <name>.npz)
+viewshed*.npz
+viewshed*.png
+viewshed*_map.html
+viewshed*_overlay.png
+
+# fireworks_walk exported point-cloud binaries (regenerate with export_walk.py;
+# each run is hundreds of MB)
+fireworks_walk/data/
+fireworks_walk/data_full/
+
+# Session scratch: saved camera poses and one-off renders/screenshots
+photo_pose.json
+photo.png
+myshot.png
+photo_louneff.png
+pool-point-cloud.jpg
+
+# OS/editor cruft
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

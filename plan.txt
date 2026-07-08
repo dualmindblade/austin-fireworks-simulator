@@ -1,0 +1,12 @@
+Task for Claude Code: Build a first-person walkable 3D viewer for a lidar point cloud with simulated fireworks, as a single-page three.js app plus a Python export script. Existing context: fireworks_viewshed.py (reads LAZ tiles, has the CRS handling, burst point, and config in feet — reuse its conventions).
+
+Python export script: read the LAZ tiles, and write a compact binary the browser can load. Subsample class-aware: keep vegetation and building points dense (~1–2 ft voxel grid), ground points coarse (~4 ft). Cap the total around 5–15M points. Export positions as float32 after subtracting a local origin and a per-point color (colorize by classification, shade by intensity or height). Also export a small ground-elevation grid (from class-2 points only, ~5 ft cells) for walking height, and the burst point, all in the same local frame. One .bin + one .json manifest.
+three.js app: load the binary into a single BufferGeometry Points object; pointer-lock first-person controls, WASD, camera clamped to ground grid + 5.6 ft, with a fly-mode toggle. Dusk sky color. Render fireworks over the burst point as a repeating animation: a shell streak rising, then an expanding sphere of glowing particles at a selectable burst height (hotkeys for 200/300/400/500/600/800 ft), additive blending, brief fade. A HUD showing current position (convert back to State Plane and lat/lon) and burst height.
+Serve with any static file server; test that frame rate survives the point budget, decimate harder if not.
+
+
+Gotchas worth stating explicitly in the prompt, because they're the three ways this silently fails:
+
+Float32 precision: State Plane coordinates are ~3×10⁶ ft. Pushed raw into GPU float32 you get ~0.25–0.5 ft quantization — visible vertex jitter that looks like the scene is boiling. Recentering on a local origin in the export step is non-negotiable.
+Point clouds under-occlude. Fireworks are bright points and the canopy is a colander of points — light will leak through gaps that leaves would fill. So the stroll gives you a lower bound on blockage: if the burst is occluded in the viewer, it's definitely occluded in reality; if it peeks through sparkle-gaps in a crown, treat that as "probably blocked in July." Rendering canopy points a bit oversized (attenuated point size, 1.5–2 ft at range) partially compensates and is worth a config knob.
+Walk on the DTM, not the DSM — clamp height to ground-classified points, otherwise you'll find yourself strolling along the treetops, which is scenic but answers the wrong question.

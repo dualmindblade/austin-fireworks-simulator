@@ -1,0 +1,795 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Barton Springs fireworks stroll</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1026; overflow: hidden; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; left: 12px; bottom: 12px; color: #cfd6e8;
+    font: 12px/1.55 Consolas, monospace; background: rgba(8,10,24,.55);
+    padding: 8px 12px; border-radius: 8px; pointer-events: none;
+    white-space: pre; text-shadow: 0 1px 2px #000;
+  }
+  #help {
+    position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+    color: #aeb6cc; font: 12px Consolas, monospace; background: rgba(8,10,24,.55);
+    padding: 6px 14px; border-radius: 8px; pointer-events: none; white-space: pre;
+  }
+  #cross {
+    position: fixed; left: 50%; top: 50%; width: 4px; height: 4px;
+    margin: -2px; border-radius: 50%; background: rgba(255,255,255,.6);
+    pointer-events: none;
+  }
+  #map {
+    position: fixed; right: 12px; bottom: 12px; display: none;
+    border: 1px solid rgba(160,180,220,.35); border-radius: 6px;
+    background: #0a0d1c; cursor: crosshair;
+  }
+  #start {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px;
+    background: rgba(6,8,20,.82); color: #e8ecf8; cursor: pointer;
+    font: 15px/1.6 Consolas, monospace; text-align: center; z-index: 5;
+  }
+  #start h1 { font: 26px Consolas, monospace; margin: 0; }
+  #bar { width: 320px; height: 8px; background: #1c2340; border-radius: 4px; overflow: hidden; }
+  #fill { height: 100%; width: 0%; background: #7fb4ff; }
+  .dim { color: #8b93ad; font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="hud" style="display:none"></div>
+<div id="help" style="display:none"></div>
+<div id="cross" style="display:none"></div>
+<canvas id="map" width="300" height="138"></canvas>
+<div id="start">
+  <h1>&#127878; Barton Springs fireworks stroll</h1>
+  <div id="loadmsg">loading point cloud&hellip;</div>
+  <div id="bar"><div id="fill"></div></div>
+  <div class="dim">WASD move &middot; Shift run &middot; mouse look &middot; F fly (Space/C up/down)<br>
+  T jump between viewing spots &middot; 1-6 burst height 200-800 ft &middot; L launch now &middot; 0 finale<br>
+  B barge beacon &middot; M sound &middot; - / = point size &middot; [ / ] density &middot; H help &middot; Esc release mouse</div>
+</div>
+
+<script type="importmap">{ "imports": { "three": "./three.module.min.js" } }</script>
+<script type="module">
+import * as THREE from 'three';
+
+const $ = id => document.getElementById(id);
+const AUTO = new URLSearchParams(location.search).has('auto');
+
+// ---------------------------------------------------------------- data load
+async function fetchBin(url, onProgress) {
+  const resp = await fetch(url);
+  const total = +resp.headers.get('Content-Length') || 0;
+  const reader = resp.body.getReader();
+  let buf = total ? new Uint8Array(total) : null;   // preallocate when we can
+  const chunks = []; let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (buf) buf.set(value, got); else chunks.push(value);
+    got += value.length;
+    if (total) onProgress(got / total);
+  }
+  if (!buf) {
+    buf = new Uint8Array(got); let off = 0;
+    for (const c of chunks) { buf.set(c, off); off += c.length; }
+  }
+  return buf.buffer;
+}
+
+// ?full=1 loads the uncapped ~58M-point export from data_full/
+const DATA_DIR = new URLSearchParams(location.search).has('full') ? 'data_full' : 'data';
+const man = await (await fetch(`${DATA_DIR}/manifest.json`)).json();
+const bin = await fetchBin(`${DATA_DIR}/points.bin`,
+  f => { $('fill').style.width = (f * 100).toFixed(1) + '%'; });
+$('loadmsg').textContent = AUTO ? 'auto mode' : 'click anywhere to start walking';
+$('fill').style.width = '100%';
+
+const N = man.n_points;
+const pos  = new Float32Array(bin, man.bytes.pos[0],  N * 3);
+const col  = new Uint8Array (bin, man.bytes.col[0],  N * 3);
+const size = new Uint8Array (bin, man.bytes.size[0], N);
+const G = man.ground_grid;
+const ground = new Float32Array(bin, man.bytes.ground[0], G.ncols * G.nrows);
+
+// ground height (u, ft) at world x=e, z=-n; bilinear, clamped
+function groundAt(e, n) {
+  let gx = (e - G.e0) / G.res, gy = (n - G.n0) / G.res;
+  gx = Math.min(Math.max(gx, 0), G.ncols - 1.001);
+  gy = Math.min(Math.max(gy, 0), G.nrows - 1.001);
+  const x0 = gx | 0, y0 = gy | 0, fx = gx - x0, fy = gy - y0;
+  const a = ground[y0 * G.ncols + x0],     b = ground[y0 * G.ncols + x0 + 1];
+  const c = ground[(y0 + 1) * G.ncols + x0], d = ground[(y0 + 1) * G.ncols + x0 + 1];
+  return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+}
+
+// ------------------------------------------------------------------- scene
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.25));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.5, 90000);
+camera.rotation.order = 'YXZ';
+
+const SKY_ZENITH  = new THREE.Color(0x0a0e24);
+const SKY_HORIZON = new THREE.Color(0x3b2a3c);
+
+let sizeMult = 1.0;
+function pixScale() {
+  return renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+}
+
+// ------------------------------------------------------------- point cloud
+const cloudUniforms = {
+  uPix: { value: pixScale() * sizeMult },
+  uFogCol: { value: SKY_HORIZON.clone() },
+  uFogD: { value: 0.00005 },
+};
+const cloudMat = new THREE.ShaderMaterial({
+  uniforms: cloudUniforms,
+  vertexColors: true,
+  vertexShader: /* glsl */`
+    attribute float psize;
+    varying vec3 vColor; varying float vDist;
+    uniform float uPix;
+    void main() {
+      vColor = color;
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      float d = max(1.0, -mv.z);
+      vDist = d;
+      // shrink very-near points so standing under a tree isn't a blob bath
+      float near = clamp(d / 30.0, 0.45, 1.0);
+      // ground points (psize >= 70) may grow larger: they must read as a
+      // continuous surface at grazing angles, and never look like balloons
+      float cap = 17.0 + step(70.0, psize) * 11.0;
+      gl_PointSize = clamp(psize * 0.05 * near * uPix / d, 1.25, cap);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: /* glsl */`
+    varying vec3 vColor; varying float vDist;
+    uniform vec3 uFogCol; uniform float uFogD;
+    void main() {
+      vec2 c = gl_PointCoord - 0.5;
+      if (dot(c, c) > 0.25) discard;
+      float f = 1.0 - exp(-pow(vDist * uFogD, 1.6));
+      gl_FragColor = vec4(mix(vColor, uFogCol, f * 0.85), 1.0);
+    }`,
+});
+const cloudGeo = new THREE.BufferGeometry();
+cloudGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+cloudGeo.setAttribute('color', new THREE.BufferAttribute(col, 3, true));
+cloudGeo.setAttribute('psize', new THREE.BufferAttribute(size, 1));
+cloudGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
+const cloud = new THREE.Points(cloudGeo, cloudMat);
+cloud.frustumCulled = false;
+scene.add(cloud);
+
+let drawFrac = 1.0;
+function applyFrac() { cloudGeo.setDrawRange(0, Math.floor(N * drawFrac)); }
+applyFrac();
+
+// dark-earth base plane under everything (fills point gaps at your feet)
+const earth = new THREE.Mesh(
+  new THREE.PlaneGeometry(120000, 120000),
+  new THREE.MeshBasicMaterial({ color: 0x14120e }));
+earth.rotation.x = -Math.PI / 2;
+earth.position.y = -1.5;
+scene.add(earth);
+
+// lake surface: blue only where the walk grid sits near lake level
+// (the lake itself has no lidar returns; its grid cells are void-filled
+// from the banks, so u < ~6 ft marks open water + immediate banks)
+{
+  const w = G.ncols, h = G.nrows;
+  const tex = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    const u = ground[i];
+    const a = Math.max(0, Math.min(1, (3.5 - u) / 2.0));
+    tex[i*4] = 13; tex[i*4+1] = 19; tex[i*4+2] = 33;
+    tex[i*4+3] = Math.round(a * 235);
+  }
+  const dt = new THREE.DataTexture(tex, w, h);
+  dt.magFilter = dt.minFilter = THREE.LinearFilter;
+  dt.colorSpace = THREE.SRGBColorSpace;   // keep the navy dark, not washed out
+  dt.needsUpdate = true;
+  const lake = new THREE.Mesh(
+    new THREE.PlaneGeometry(w * G.res, h * G.res),
+    new THREE.MeshBasicMaterial({ map: dt, transparent: true, depthWrite: false }));
+  lake.rotation.x = -Math.PI / 2;
+  lake.position.set(G.e0 + w * G.res / 2, -0.5, -(G.n0 + h * G.res / 2));
+  scene.add(lake);
+}
+
+// ---------------------------------------------------------------- sky dome
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false,
+  uniforms: {
+    uZen: { value: SKY_ZENITH }, uHor: { value: SKY_HORIZON },
+    uWest: { value: new THREE.Vector3(-0.875, 0, -0.485) },   // WNW sunset
+    uGlow: { value: new THREE.Vector3(0.94, 0, -0.34) },      // downtown ENE
+  },
+  vertexShader: /* glsl */`
+    varying vec3 vDir;
+    void main() {
+      vDir = position;
+      vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      gl_Position = p.xyww;   // pin to far plane
+    }`,
+  fragmentShader: /* glsl */`
+    varying vec3 vDir;
+    uniform vec3 uZen, uHor, uWest, uGlow;
+    void main() {
+      vec3 d = normalize(vDir);
+      float y = clamp(d.y, 0.0, 1.0);
+      vec3 sky = mix(uHor, uZen, pow(y, 0.55));
+      float horiz = pow(1.0 - y, 3.0);
+      vec2 dh = normalize(d.xz + vec2(1e-5));
+      float w = max(dot(dh, normalize(uWest.xz)), 0.0);
+      sky += vec3(0.85, 0.34, 0.16) * pow(w, 5.0) * horiz * 0.55;   // sunset remnant
+      float g = max(dot(dh, normalize(uGlow.xz)), 0.0);
+      sky += vec3(0.9, 0.55, 0.3) * pow(g, 3.0) * horiz * 0.30;     // city glow
+      sky += uHor * horiz * 0.12;
+      gl_FragColor = vec4(sky, 1.0);
+    }`,
+});
+const sky = new THREE.Mesh(new THREE.SphereGeometry(45000, 32, 16), skyMat);
+sky.frustumCulled = false;
+scene.add(sky);
+
+// stars
+{
+  const NS = 1400, sp = new Float32Array(NS * 3);
+  for (let i = 0; i < NS; i++) {
+    const t = Math.random() * Math.PI * 2, u = 0.06 + 0.94 * Math.random();
+    const r = 43000, s = Math.sqrt(1 - u * u);
+    sp[i*3] = r * s * Math.cos(t); sp[i*3+1] = r * u; sp[i*3+2] = r * s * Math.sin(t);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(sp, 3));
+  const m = new THREE.PointsMaterial({ color: 0x9fb0d8, size: 1.6,
+    sizeAttenuation: false, transparent: true, opacity: 0.55, depthWrite: false });
+  const stars = new THREE.Points(g, m);
+  stars.frustumCulled = false;
+  sky.add(stars);
+}
+
+// --------------------------------------------------------------- fireworks
+const HEIGHTS = [200, 300, 400, 500, 600, 800];
+let burstH = 400;
+const BURST = new THREE.Vector3(man.burst.e, 0, -man.burst.n);
+const PALETTES = [
+  [0xffd27a, 0xffb347], [0xff5a4d, 0xffa08a], [0x6fa8ff, 0x9fd0ff],
+  [0x62e88a, 0xb4ffcf], [0xc879ff, 0xff9fe8], [0xfff6e0, 0xcfe0ff],
+  [0x53e0d0, 0x9ff5ec], [0xff7ab8, 0xffd0e4],
+];
+
+function flashTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, 'rgba(255,255,255,1)');
+  g.addColorStop(0.25, 'rgba(255,240,210,0.55)');
+  g.addColorStop(1, 'rgba(255,220,180,0)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+}
+const FLASH_TEX = flashTexture();
+
+class Shell {
+  constructor() {
+    const TR = 16, aI = new Float32Array(TR);
+    for (let i = 0; i < TR; i++) aI[i] = i;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(TR * 3), 3));
+    g.setAttribute('aI', new THREE.BufferAttribute(aI, 1));
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
+    this.u = {
+      uT: { value: 0 }, uT0: { value: -1e9 }, uDur: { value: 2 },
+      uFrom: { value: new THREE.Vector3() }, uTo: { value: new THREE.Vector3() },
+      uSeed: { value: 0 }, uPix: { value: 1 },
+    };
+    this.obj = new THREE.Points(g, new THREE.ShaderMaterial({
+      uniforms: this.u, transparent: true, depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      vertexShader: /* glsl */`
+        attribute float aI;
+        uniform float uT, uT0, uDur, uSeed, uPix;
+        uniform vec3 uFrom, uTo;
+        varying float vA;
+        void main() {
+          float tt = clamp((uT - uT0) / uDur - aI * 0.012, 0.0, 1.0);
+          float e = tt * (2.0 - tt);
+          vec3 p = mix(uFrom, uTo, e);
+          p.x += sin(tt * 7.0 + uSeed) * 5.0 * tt;
+          p.z += cos(tt * 6.0 + uSeed * 1.7) * 5.0 * tt;
+          float endFade = 1.0 - smoothstep(0.92, 1.0, (uT - uT0) / uDur);
+          vA = (1.0 - aI / 16.0) * endFade * step(0.0001, tt) * (1.0 - step(1.0, tt) * step(15.5, aI));
+          vec4 mv = modelViewMatrix * vec4(p, 1.0);
+          float d = max(1.0, -mv.z);
+          gl_PointSize = clamp((2.2 - aI * 0.09) * uPix / d, 1.0, 10.0);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: /* glsl */`
+        varying float vA;
+        void main() {
+          vec2 c = gl_PointCoord - 0.5;
+          float r2 = dot(c, c);
+          if (r2 > 0.25) discard;
+          gl_FragColor = vec4(vec3(1.0, 0.78, 0.5) * 1.6, vA * smoothstep(0.25, 0.05, r2));
+        }`,
+    }));
+    this.obj.frustumCulled = false;
+    this.done = true;
+    scene.add(this.obj);
+  }
+  fire(now, from, to, dur) {
+    this.u.uT0.value = now; this.u.uDur.value = dur;
+    this.u.uFrom.value.copy(from); this.u.uTo.value.copy(to);
+    this.u.uSeed.value = Math.random() * 10;
+    this.endT = now + dur; this.done = false;
+  }
+  update(now) {
+    this.u.uT.value = now; this.u.uPix.value = pixScale();
+    if (!this.done && now >= this.endT) { this.done = true; return true; }
+    return false;
+  }
+}
+
+class Burst {
+  constructor(nPart = 3800) {
+    const dir = new Float32Array(nPart * 3), rnd = new Float32Array(nPart);
+    for (let i = 0; i < nPart; i++) {
+      // uniform on sphere, mild radius variance
+      const z = Math.random() * 2 - 1, t = Math.random() * Math.PI * 2;
+      const s = Math.sqrt(1 - z * z), m = 0.55 + 0.45 * Math.cbrt(Math.random());
+      dir[i*3] = s * Math.cos(t) * m; dir[i*3+1] = z * m; dir[i*3+2] = s * Math.sin(t) * m;
+      rnd[i] = Math.random();
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(nPart * 3), 3));
+    g.setAttribute('aDir', new THREE.BufferAttribute(dir, 3));
+    g.setAttribute('aRnd', new THREE.BufferAttribute(rnd, 1));
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
+    this.u = {
+      uT: { value: 0 }, uT1: { value: -1e9 }, uLife: { value: 2.6 },
+      uPos: { value: new THREE.Vector3() }, uV0: { value: 400 },
+      uColA: { value: new THREE.Color() }, uColB: { value: new THREE.Color() },
+      uMode: { value: 0 }, uPix: { value: 1 },
+    };
+    this.obj = new THREE.Points(g, new THREE.ShaderMaterial({
+      uniforms: this.u, transparent: true, depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      vertexShader: /* glsl */`
+        attribute vec3 aDir; attribute float aRnd;
+        uniform float uT, uT1, uLife, uV0, uMode, uPix;
+        uniform vec3 uPos, uColA, uColB;
+        varying vec3 vCol; varying float vA;
+        void main() {
+          float t = uT - uT1;
+          if (t < 0.0 || t > uLife) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); gl_PointSize = 0.0; return; }
+          float k = 1.6;
+          float tau = (1.0 - exp(-k * t)) / k;
+          vec3 p = uPos + aDir * uV0 * tau;
+          p.y -= (11.0 + 9.0 * aRnd) * t * t;
+          float lf = t / uLife;
+          vA = 1.0 - smoothstep(0.55, 1.0, lf);
+          if (uMode > 0.5) vA *= 0.6 + 0.4 * sin((35.0 + 30.0 * aRnd) * t + aRnd * 40.0);
+          vCol = mix(uColA, uColB, aRnd);
+          vCol = mix(vCol, vec3(1.0, 0.5, 0.2), smoothstep(0.5, 0.95, lf) * 0.5);
+          vCol *= 1.0 + 2.5 * exp(-7.0 * t);
+          vec4 mv = modelViewMatrix * vec4(p, 1.0);
+          float d = max(1.0, -mv.z);
+          gl_PointSize = clamp((3.6 - 2.1 * lf) * uPix / d, 1.5, 20.0);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: /* glsl */`
+        varying vec3 vCol; varying float vA;
+        void main() {
+          vec2 c = gl_PointCoord - 0.5;
+          float r2 = dot(c, c);
+          if (r2 > 0.25) discard;
+          gl_FragColor = vec4(vCol, vA * smoothstep(0.25, 0.03, r2));
+        }`,
+    }));
+    this.obj.frustumCulled = false;
+    scene.add(this.obj);
+    this.flash = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: FLASH_TEX, blending: THREE.AdditiveBlending, depthWrite: false,
+      transparent: true, opacity: 0 }));
+    scene.add(this.flash);
+    this.t1 = -1e9;
+  }
+  fire(now, p, radius, palette, mode) {
+    this.u.uT1.value = now; this.t1 = now;
+    this.u.uPos.value.copy(p);
+    this.u.uLife.value = 2.4 + Math.random() * 0.6;
+    const k = 1.6, spread = 1.1;
+    this.u.uV0.value = radius / ((1 - Math.exp(-k * spread)) / k);
+    this.u.uColA.value.setHex(palette[0]);
+    this.u.uColB.value.setHex(palette[1]);
+    this.u.uMode.value = mode;
+    this.flash.position.copy(p);
+    this.flash.scale.setScalar(radius * 2.4);
+  }
+  update(now) {
+    this.u.uT.value = now; this.u.uPix.value = pixScale();
+    const ft = now - this.t1;
+    this.flash.material.opacity = ft >= 0 && ft < 0.3 ? 0.85 * (1 - ft / 0.3) : 0;
+  }
+}
+
+// barge beacon
+const beacon = new THREE.Mesh(
+  new THREE.CylinderGeometry(2.5, 2.5, 220, 10, 1, true),
+  new THREE.MeshBasicMaterial({ color: 0x5fd7ff, transparent: true, opacity: 0.16,
+    blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+beacon.position.set(BURST.x, 110, BURST.z);
+beacon.frustumCulled = false;
+scene.add(beacon);
+
+// ------------------------------------------------------------------- audio
+let muted = false, actx = null;
+function ensureAudio() {
+  if (!actx) {
+    actx = new (window.AudioContext || window.webkitAudioContext)();
+    const len = actx.sampleRate * 2;
+    const buf = actx.createBuffer(1, len, actx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    actx._noise = buf;
+  }
+  if (actx.state === 'suspended') actx.resume();
+}
+function boom(dist, big) {
+  if (muted || !actx) return;
+  const delay = dist / 1116;                    // speed of sound, ft/s
+  const t = actx.currentTime + delay;
+  const vol = Math.min(0.55, 900 / Math.max(300, dist)) * (big ? 1.3 : 1);
+  const src = actx.createBufferSource(); src.buffer = actx._noise;
+  const lp = actx.createBiquadFilter(); lp.type = 'lowpass';
+  lp.frequency.setValueAtTime(320, t);
+  lp.frequency.exponentialRampToValueAtTime(60, t + 1.4);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(vol, t + 0.015);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 1.6);
+  src.connect(lp).connect(g).connect(actx.destination);
+  src.start(t); src.stop(t + 1.8);
+  const o = actx.createOscillator(); o.type = 'sine';
+  o.frequency.setValueAtTime(52, t);
+  o.frequency.exponentialRampToValueAtTime(28, t + 0.9);
+  const og = actx.createGain();
+  og.gain.setValueAtTime(0, t);
+  og.gain.linearRampToValueAtTime(vol * 0.8, t + 0.02);
+  og.gain.exponentialRampToValueAtTime(0.001, t + 1.1);
+  o.connect(og).connect(actx.destination);
+  o.start(t); o.stop(t + 1.2);
+}
+
+// ------------------------------------------------------------ show control
+const shells = Array.from({ length: 5 }, () => new Shell());
+const bursts = Array.from({ length: 6 }, () => new Burst());
+let burstIdx = 0, shellIdx = 0;
+let tNext = 0, finaleUntil = 0, lastBurstY = 0;
+
+function launch(now, opts = {}) {
+  const h = opts.h ?? burstH;
+  const s = shells[shellIdx]; shellIdx = (shellIdx + 1) % shells.length;
+  const from = new THREE.Vector3(BURST.x + (Math.random() - 0.5) * 30, 0.5,
+                                 BURST.z + (Math.random() - 0.5) * 30);
+  const to = new THREE.Vector3(BURST.x + (Math.random() - 0.5) * 120, h,
+                               BURST.z + (Math.random() - 0.5) * 120);
+  const dur = opts.fast ? 1.2 : 1.6 + h / 700;
+  s.fire(now, from, to, dur);
+  // payload rides ON the shell: re-firing a pooled shell overwrites it, so a
+  // burst can never consume a stale target from an earlier launch
+  s.payload = { to, h,
+    palette: PALETTES[(Math.random() * PALETTES.length) | 0],
+    mode: Math.random() < 0.3 ? 1 : 0,
+    twin: !opts.twin && !opts.fast && Math.random() < 0.22 };
+}
+
+function updateShow(now) {
+  const finale = now < finaleUntil;
+  if (now >= tNext) {
+    launch(now, { fast: finale });
+    tNext = now + (finale ? 0.45 + Math.random() * 0.35 : 3.4 + Math.random() * 2.6);
+  }
+  for (const s of shells) if (s.update(now)) {
+    const q = s.payload;
+    if (q) {
+      s.payload = null;
+      const b = bursts[burstIdx]; burstIdx = (burstIdx + 1) % bursts.length;
+      const radius = (90 + 0.32 * q.h) * (0.85 + Math.random() * 0.3);
+      b.fire(now, q.to, radius, q.palette, q.mode);
+      lastBurstY = q.to.y;
+      boom(camera.position.distanceTo(q.to), q.h >= 600);
+      if (q.twin) launch(now, { h: q.h * 0.8, twin: true });
+    }
+  }
+  for (const b of bursts) b.update(now);
+  beacon.material.opacity = beaconOn ? 0.10 + 0.07 * Math.sin(now * 2.2) : 0;
+}
+
+// ---------------------------------------------------------------- controls
+const player = { yaw: 0, pitch: -0.02, fly: false };
+{
+  const s = man.spawn;
+  camera.position.set(s.e, groundAt(s.e, s.n) + man.eye_height_ft, -s.n);
+  const dx = BURST.x - s.e, dz = BURST.z - (-s.n);
+  player.yaw = Math.atan2(-dx, -dz);
+}
+let beaconOn = true;
+const keys = new Set();
+let locked = false;
+
+function startPointerLock() { renderer.domElement.requestPointerLock(); }
+$('start').addEventListener('click', () => { ensureAudio(); startPointerLock(); });
+// clicking the scene (re)grabs the mouse too -- covers ?auto=1 demo mode
+renderer.domElement.addEventListener('click', () => {
+  if (!locked) { ensureAudio(); startPointerLock(); }
+});
+document.addEventListener('pointerlockchange', () => {
+  locked = document.pointerLockElement === renderer.domElement;
+  $('start').style.display = locked || AUTO ? 'none' : 'flex';
+  for (const el of ['hud', 'help', 'cross']) $(el).style.display = locked || AUTO ? 'block' : 'none';
+});
+document.addEventListener('mousemove', e => {
+  if (!locked) return;
+  player.yaw -= e.movementX * 0.0022;
+  player.pitch = Math.min(1.5, Math.max(-1.5, player.pitch - e.movementY * 0.0022));
+});
+document.addEventListener('keydown', e => {
+  if (e.repeat) return;
+  keys.add(e.code);
+  const idx = ['Digit1','Digit2','Digit3','Digit4','Digit5','Digit6'].indexOf(e.code);
+  if (idx >= 0) burstH = HEIGHTS[idx];
+  else if (e.code === 'Digit0') { finaleUntil = clockNow + 12; tNext = clockNow; }
+  else if (e.code === 'KeyF') player.fly = !player.fly;
+  else if (e.code === 'KeyL') tNext = clockNow;
+  else if (e.code === 'KeyB') beaconOn = !beaconOn;
+  else if (e.code === 'KeyT') gotoSpot(spotIdx + 1);
+  else if (e.code === 'KeyN') mapOn = !mapOn;
+  else if (e.code === 'KeyP') savePose();
+  else if (e.code === 'KeyM') { muted = !muted; if (!muted) ensureAudio(); }
+  else if (e.code === 'KeyH') helpOn = !helpOn;
+  else if (e.code === 'Minus')  { sizeMult = Math.max(0.4, sizeMult / 1.25); }
+  else if (e.code === 'Equal')  { sizeMult = Math.min(3.0, sizeMult * 1.25); }
+  else if (e.code === 'BracketLeft')  { drawFrac = Math.max(0.1, drawFrac - 0.15); applyFrac(); }
+  else if (e.code === 'BracketRight') { drawFrac = Math.min(1.0, drawFrac + 0.15); applyFrac(); }
+});
+document.addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+function move(dt) {
+  const f = new THREE.Vector3(-Math.sin(player.yaw), 0, -Math.cos(player.yaw));
+  const r = new THREE.Vector3(Math.cos(player.yaw), 0, -Math.sin(player.yaw));
+  const run = keys.has('ShiftLeft') || keys.has('ShiftRight');
+  let v = new THREE.Vector3();
+  const fwd = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) -
+              (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+  const str = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) -
+              (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+  if (player.fly) {
+    const look = new THREE.Vector3();
+    camera.getWorldDirection(look);
+    v.addScaledVector(look, fwd).addScaledVector(r, str);
+    v.y += (keys.has('Space') ? 1 : 0) - (keys.has('KeyC') ? 1 : 0);
+    v.normalize().multiplyScalar((run ? 190 : 48) * dt);
+    camera.position.add(v);
+    camera.position.y = Math.max(camera.position.y, groundAt(camera.position.x, -camera.position.z) + 3);
+  } else {
+    v.addScaledVector(f, fwd).addScaledVector(r, str);
+    if (v.lengthSq() > 0) v.normalize().multiplyScalar((run ? 26 : 8.5) * dt);
+    camera.position.add(v);
+    const ty = groundAt(camera.position.x, -camera.position.z) + man.eye_height_ft;
+    camera.position.y += (ty - camera.position.y) * Math.min(1, dt * 9);
+  }
+  camera.rotation.set(player.pitch, player.yaw, 0);
+}
+
+// --------------------------------------------------------------------- hud
+let helpOn = true, fpsEMA = 60, lastAuto = 0;
+const COMPASS = ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
+function updateHud() {
+  const e = camera.position.x, n = -camera.position.z;
+  const [a0, a1, a2] = man.to_lonlat.lon, [b0, b1, b2] = man.to_lonlat.lat;
+  const lon = a0 + a1 * e + a2 * n, lat = b0 + b1 * e + b2 * n;
+  const az = ((Math.atan2(-Math.sin(player.yaw), Math.cos(player.yaw)) * 180 / Math.PI) + 360) % 360;
+  const compass = COMPASS[Math.round(az / 22.5) % 16];
+  const dist = Math.hypot(e - man.burst.e, n - man.burst.n);
+  const elev = camera.position.y + man.origin_sp[2];
+  const spot = (clockNow - spotMsgT < 4 && spotMsg) ? `▸ ${spotMsg}\n` : '';
+  $('hud').textContent = spot +
+    `${lat.toFixed(6)}, ${lon.toFixed(6)}\n` +
+    `SP ${Math.round(e + man.origin_sp[0]).toLocaleString()} E  ` +
+    `${Math.round(n + man.origin_sp[1]).toLocaleString()} N   elev ${elev.toFixed(0)} ft\n` +
+    `${compass} ${az.toFixed(0)}°  ${player.fly ? 'FLY' : 'WALK'}  ` +
+    `burst ${burstH} ft  barge ${Math.round(dist).toLocaleString()} ft\n` +
+    `${(N * drawFrac / 1e6).toFixed(1)}M pts (${(drawFrac * 100) | 0}%)  ` +
+    `size x${sizeMult.toFixed(2)}  ${fpsEMA.toFixed(0)} fps`;
+  $('help').style.display = helpOn && (locked || AUTO) ? 'block' : 'none';
+  $('help').textContent =
+    'WASD move | Shift run | F fly | Space/C up/dn | T next spot | 1-6 burst ht | L launch | 0 finale | N map (click it to teleport) | P photo pose | B beacon | M sound | -/= size | [/] density | H hide';
+}
+
+// ----------------------------------------------------------------- minimap
+const MAP_W_FT = G.ncols * G.res, MAP_H_FT = G.nrows * G.res;
+let mapOn = true;
+const mapBg = document.createElement('canvas');
+{
+  const mc = $('map');
+  mc.height = Math.round(mc.width * MAP_H_FT / MAP_W_FT);
+}
+function bakeMinimap() {
+  // one-time top-down orthographic render of the point cloud
+  const w = 1024, h = Math.round(w * MAP_H_FT / MAP_W_FT);
+  const rt = new THREE.WebGLRenderTarget(w, h);
+  const cam = new THREE.OrthographicCamera(-MAP_W_FT/2, MAP_W_FT/2,
+                                           MAP_H_FT/2, -MAP_H_FT/2, 1, 6000);
+  cam.position.set(G.e0 + MAP_W_FT/2, 3000, -(G.n0 + MAP_H_FT/2));
+  cam.up.set(0, 0, -1);                       // north-up
+  cam.lookAt(cam.position.x, 0, cam.position.z);
+  const savedPix = cloudUniforms.uPix.value;
+  const savedRange = cloudGeo.drawRange.count;
+  cloudUniforms.uPix.value = 2600;            // ~2 px points at map scale
+  cloudGeo.setDrawRange(0, N);
+  sky.visible = false;
+  renderer.setRenderTarget(rt);
+  renderer.render(scene, cam);
+  const px = new Uint8Array(w * h * 4);
+  renderer.readRenderTargetPixels(rt, 0, 0, w, h, px);
+  renderer.setRenderTarget(null);
+  sky.visible = true;
+  cloudUniforms.uPix.value = savedPix;
+  cloudGeo.setDrawRange(0, savedRange);
+  rt.dispose();
+  mapBg.width = w; mapBg.height = h;
+  const ctx = mapBg.getContext('2d');
+  const img = ctx.createImageData(w, h);
+  for (let r = 0; r < h; r++)                 // GL rows are bottom-up
+    img.data.set(px.subarray((h - 1 - r) * w * 4, (h - r) * w * 4), r * w * 4);
+  ctx.putImageData(img, 0, 0);
+}
+function mapXY(e, n, c) {
+  return [(e - G.e0) / MAP_W_FT * c.width,
+          (1 - (n - G.n0) / MAP_H_FT) * c.height];
+}
+function drawMap() {
+  const c = $('map');
+  c.style.display = mapOn && (locked || AUTO) ? 'block' : 'none';
+  if (!mapOn) return;
+  const ctx = c.getContext('2d');
+  ctx.filter = 'brightness(1.9) saturate(1.15)';
+  ctx.drawImage(mapBg, 0, 0, c.width, c.height);
+  ctx.filter = 'none';
+  const [bx, by] = mapXY(man.burst.e, man.burst.n, c);
+  ctx.strokeStyle = 'rgba(255,210,122,.9)'; ctx.lineWidth = 1.2;
+  ctx.strokeRect(bx - 3, by - 3, 6, 6);
+  ctx.fillStyle = '#ffd27a';
+  ctx.beginPath(); ctx.arc(bx, by, 1.8, 0, 7); ctx.fill();
+  const [x, y] = mapXY(camera.position.x, -camera.position.z, c);
+  const ang = Math.atan2(-Math.cos(player.yaw), -Math.sin(player.yaw));
+  ctx.fillStyle = 'rgba(127,180,255,.22)';
+  ctx.beginPath(); ctx.moveTo(x, y);
+  ctx.arc(x, y, 24, ang - 0.55, ang + 0.55); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#8fc1ff';
+  ctx.beginPath(); ctx.arc(x, y, 3, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#0a0d1c'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(x, y, 3, 0, 7); ctx.stroke();
+}
+$('map').addEventListener('click', ev => {
+  const r = $('map').getBoundingClientRect();
+  const e = G.e0 + (ev.clientX - r.left) / r.width * MAP_W_FT;
+  const n = G.n0 + (1 - (ev.clientY - r.top) / r.height) * MAP_H_FT;
+  camera.position.set(e, groundAt(e, n) + man.eye_height_ft, -n);
+  fpsEMA = 60; perfT = 0;
+});
+
+// ---------------------------------------------------------- preset spots
+function lonlatToEN(lat, lon) {
+  const [a0, a1, a2] = man.to_lonlat.lon, [b0, b1, b2] = man.to_lonlat.lat;
+  const det = a1 * b2 - a2 * b1;
+  return { e: (b2 * (lon - a0) - a2 * (lat - b0)) / det,
+           n: (-b1 * (lon - a0) + a1 * (lat - b0)) / det };
+}
+const SPOTS = [
+  ['Barton Springs Pool lawn', 30.26370, -97.77020],
+  ['Zilker Great Lawn',        30.26680, -97.76870],
+  ['Barton Creek mouth',       30.26410, -97.76490],
+  ['Lou Neff Point',           30.26630, -97.75860],
+  ['Auditorium Shores',        30.26150, -97.75110],
+];
+let spotIdx = -1, spotMsg = '', spotMsgT = 0;
+function gotoSpot(i) {
+  spotIdx = ((i % SPOTS.length) + SPOTS.length) % SPOTS.length;
+  const [name, lat, lon] = SPOTS[spotIdx];
+  const { e, n } = lonlatToEN(lat, lon);
+  camera.position.set(e, groundAt(e, n) + man.eye_height_ft, -n);
+  const dx = BURST.x - e, dz = BURST.z - (-n);
+  player.yaw = Math.atan2(-dx, -dz);
+  player.pitch = Math.atan2(burstH, Math.hypot(dx, dz));
+  spotMsg = name; spotMsgT = clockNow;
+  fpsEMA = 60; perfT = 0;   // don't let the teleport hitch trigger decimation
+}
+
+// ------------------------------------------------------- photo-pose export
+function savePose() {
+  const pose = {
+    e: camera.position.x, n: -camera.position.z, u: camera.position.y,
+    yaw: player.yaw, pitch: player.pitch, fov: camera.fov,
+    burst: burstH, note: 'feed me to photo_full.py',
+  };
+  const blob = new Blob([JSON.stringify(pose, null, 1)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'photo_pose.json';
+  a.click();
+  URL.revokeObjectURL(a.href);
+  spotMsg = 'pose saved -> photo_pose.json'; spotMsgT = clockNow;
+}
+
+// ------------------------------------------------------------------- debug
+window.__fw = {
+  ready: true,
+  teleport(e, n, yaw = 0, pitch = 0) {
+    camera.position.set(e, groundAt(e, n) + man.eye_height_ft, -n);
+    player.yaw = yaw; player.pitch = pitch;
+  },
+  lookAtBurst(h = burstH) {
+    const dx = BURST.x - camera.position.x, dz = BURST.z - camera.position.z;
+    player.yaw = Math.atan2(-dx, -dz);
+    const d = Math.hypot(dx, dz);
+    player.pitch = Math.atan2(h - camera.position.y, d);
+  },
+  burstNow(h = burstH) {
+    const b = bursts[burstIdx]; burstIdx = (burstIdx + 1) % bursts.length;
+    const p = new THREE.Vector3(BURST.x, h, BURST.z);
+    b.fire(clockNow, p, 90 + 0.32 * h, PALETTES[0], 0);
+  },
+  setH(h) { burstH = h; },
+  launch() { tNext = clockNow; },
+  setFrac(f) { drawFrac = f; applyFrac(); },
+  stats: () => ({ fps: fpsEMA, n: N, drawFrac, lastBurstY, pos: camera.position.toArray() }),
+};
+
+// -------------------------------------------------------------------- loop
+const clock = new THREE.Clock();
+let clockNow = 0, hudT = 0, perfT = 0;
+if (AUTO) {
+  $('start').style.display = 'none';
+  for (const el of ['hud', 'help', 'cross']) $(el).style.display = 'block';
+}
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(0.05, clock.getDelta());
+  clockNow = clock.elapsedTime;
+  fpsEMA += (1 / Math.max(dt, 1e-4) - fpsEMA) * 0.05;
+  if (locked || AUTO) move(dt);
+  sky.position.copy(camera.position);
+  cloudUniforms.uPix.value = pixScale() * sizeMult;
+  updateShow(clockNow);
+  // auto-decimate if struggling
+  perfT += dt;
+  if (perfT > 3 && fpsEMA < 24 && drawFrac > 0.25) {
+    drawFrac = Math.max(0.25, drawFrac - 0.15); applyFrac(); perfT = 0;
+  }
+  hudT += dt;
+  if (hudT > 0.12) { updateHud(); drawMap(); hudT = 0; }
+  renderer.render(scene, camera);
+});
+bakeMinimap();
+</script>
+</body>
+</html>

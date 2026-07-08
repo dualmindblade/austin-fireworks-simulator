@@ -1,0 +1,6 @@
+numpy
+laspy[lazrs]
+pyproj
+scipy
+matplotlib
+folium
